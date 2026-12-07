@@ -1,6 +1,6 @@
 # Folders
 
-`node-red-contrib-folders` 2.0.2
+`node-red-contrib-folders` 2.0.3
 
 Folders adds a folder hierarchy to Node-RED's built-in Explorer for organising flows and subflows. It keeps the native Explorer rows and controls while adding batch actions, appearance settings, sorting, filtering, and a dedicated view for global configuration nodes.
 
