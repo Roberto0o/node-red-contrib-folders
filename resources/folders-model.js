@@ -6,6 +6,7 @@
     module.exports = api;
   } else {
     root.NodeRedFoldersModel = api;
+    root.dispatchEvent(new Event("folders:model-ready"));
   }
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";

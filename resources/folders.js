@@ -6,20 +6,11 @@
   const GLOBAL_ENV_NAME = "folders";
   const DEFAULT_FLOW_ICON = "red-ui-icons red-ui-icons-flow";
   const LOCAL_STATE_KEY = "node-red-contrib-folders.nativeState";
-  const LOCAL_CONFIG_BACKUP_KEY = "node-red-contrib-folders.configBackup";
   const EVENT_NAMESPACE = ".folders-native";
-  const Model = window.NodeRedFoldersModel;
+  let Model = window.NodeRedFoldersModel;
 
-  if (!Model) {
-    console.error(
-      "[folders] folders-model.js did not load. Native Explorer was not changed.",
-    );
-    return;
-  }
-
-  let folderConfig = Model.emptyConfig();
-  let configSaveTimer = null;
-  let storageRetryTimer = null;
+  let folderConfig;
+  let configReady = false;
   let attachTimer = null;
   let reconcileTimer = null;
   let decorateTimer = null;
@@ -30,7 +21,6 @@
   let reconciling = false;
   let compatibilityWarningShown = false;
   let storageInvalid = false;
-  let loadedFromLocalBackup = false;
   let pendingRename = null;
   let stateUpdateUntil = 0;
   let structureUpdateUntil = 0;
@@ -151,51 +141,25 @@
     return node.env;
   }
 
-  function collectGlobalConfigNodes() {
-    const result = [];
-    const seen = new Set();
-    function add(node) {
-      if (!node || node.type !== GLOBAL_CONFIG_TYPE || seen.has(node)) {
-        return;
-      }
-      seen.add(node);
-      ensureEnv(node);
-      if (!node.modules || typeof node.modules !== "object") {
-        node.modules = {};
-      }
-      result.push(node);
-    }
-    try {
-      if (RED.nodes && typeof RED.nodes.eachConfig === "function") {
-        RED.nodes.eachConfig(add);
-      }
-    } catch (err) {}
-    try {
-      if (RED.nodes && typeof RED.nodes.eachNode === "function") {
-        RED.nodes.eachNode(add);
-      }
-    } catch (err) {}
-    try {
-      if (RED.nodes && typeof RED.nodes.filterNodes === "function") {
-        (RED.nodes.filterNodes({ type: GLOBAL_CONFIG_TYPE }) || []).forEach(
-          add,
-        );
-      }
-    } catch (err) {}
-    return result;
+  function getFoldersEntry(node) {
+    const env = node && Array.isArray(node.env) ? node.env : [];
+    return env.find(function (entry) {
+      return entry && entry.name === GLOBAL_ENV_NAME;
+    });
   }
 
   function getGlobalConfigNode() {
-    const nodes = collectGlobalConfigNodes();
-    return (
-      nodes.find(function (node) {
-        return ensureEnv(node).some(function (entry) {
-          return entry && entry.name === GLOBAL_ENV_NAME && entry.value;
-        });
-      }) ||
-      nodes[0] ||
-      null
-    );
+    let globalNode = null;
+    let foldersNode = null;
+    RED.nodes.eachConfig(function (node) {
+      if (node.type === GLOBAL_CONFIG_TYPE) {
+        globalNode = node;
+        if (getFoldersEntry(node)) {
+          foldersNode = node;
+        }
+      }
+    });
+    return foldersNode || globalNode;
   }
 
   function createGlobalConfigNode() {
@@ -216,148 +180,76 @@
       credentials: { _: {}, map: {} },
       _def: definition,
     };
-    const added = RED.nodes.add(node, { source: PLUGIN_ID });
-    RED.nodes.dirty(true);
-    return added || node;
+    return RED.nodes.add(node, { source: PLUGIN_ID });
   }
 
   function readStoredConfig() {
     storageInvalid = false;
-    loadedFromLocalBackup = false;
-    let globalConfig = null;
-    const candidates = collectGlobalConfigNodes();
-    for (let index = 0; index < candidates.length; index += 1) {
-      const entry = ensureEnv(candidates[index]).find(function (item) {
-        return item && item.name === GLOBAL_ENV_NAME;
-      });
-      if (!entry || !String(entry.value || "").trim()) {
-        continue;
-      }
-      try {
-        globalConfig = Model.normaliseConfig(JSON.parse(entry.value));
-        break;
-      } catch (err) {
-        storageInvalid = true;
-        console.error("[folders] Invalid global folders JSON.", err);
-        notify(
-          "The global folders data is invalid. Repair the global folders environment variable.",
-          "error",
-        );
-        return Model.emptyConfig();
-      }
+    const entry = getFoldersEntry(getGlobalConfigNode());
+    if (!entry || entry.value == null || entry.value === "") {
+      return Model.emptyConfig();
     }
-    let backupConfig = null;
     try {
-      const backup = localStorage.getItem(LOCAL_CONFIG_BACKUP_KEY);
-      if (backup) {
-        backupConfig = Model.normaliseConfig(JSON.parse(backup));
+      const value =
+        typeof entry.value === "string" ? JSON.parse(entry.value) : entry.value;
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error("Expected a JSON object.");
       }
+      return Model.normaliseConfig(value);
     } catch (err) {
-      console.warn("[folders] Ignoring invalid local folder backup.", err);
+      storageInvalid = true;
+      console.error("[folders] Invalid global folders JSON.", err);
+      notify("Check the JSON in the global folders variable.", "error");
+      return Model.emptyConfig();
     }
-    if (
-      backupConfig &&
-      (!globalConfig ||
-        String(backupConfig.updatedAt || "") >
-          String(globalConfig.updatedAt || ""))
-    ) {
-      loadedFromLocalBackup = true;
-      return backupConfig;
-    }
-    return globalConfig || backupConfig || Model.emptyConfig();
   }
 
   function writeStoredConfig() {
     const payload = Model.toStorageConfig(folderConfig);
     const encoded = JSON.stringify(payload);
-    try {
-      localStorage.setItem(LOCAL_CONFIG_BACKUP_KEY, encoded);
-    } catch (err) {}
-    let node = getGlobalConfigNode();
+    const node = getGlobalConfigNode() || createGlobalConfigNode();
     if (!node) {
-      node = createGlobalConfigNode();
+      throw new Error("Global configuration is unavailable.");
     }
-    if (!node) {
-      folderConfig = Model.normaliseConfig(payload);
-      return false;
+    const env = ensureEnv(node).slice();
+    const index = env.indexOf(getFoldersEntry(node));
+    const entry = { name: GLOBAL_ENV_NAME, value: encoded, type: "json" };
+    if (index === -1) {
+      env.push(entry);
+    } else {
+      env[index] = entry;
     }
-    let entry = ensureEnv(node).find(function (item) {
-      return item && item.name === GLOBAL_ENV_NAME;
-    });
-    if (!entry) {
-      entry = { name: GLOBAL_ENV_NAME, value: "", type: "json" };
-      node.env.push(entry);
-    }
-    entry.name = GLOBAL_ENV_NAME;
-    entry.type = "json";
-    entry.value = encoded;
+    node.env = env;
     node.changed = true;
-    if (!node.modules || typeof node.modules !== "object") {
-      node.modules = {};
-    }
     RED.nodes.dirty(true);
     folderConfig = Model.normaliseConfig(payload);
     storageInvalid = false;
-    return payload;
   }
 
-  function scheduleStorageRetry() {
-    if (!started || storageRetryTimer) {
+  function loadConfig() {
+    folderConfig = readStoredConfig();
+    syncKnownItems();
+    configReady = true;
+  }
+
+  function saveConfigNow() {
+    if (!configReady) {
       return;
     }
-    storageRetryTimer = setTimeout(function () {
-      storageRetryTimer = null;
-      if (started && !saveConfigNow(true)) {
-        scheduleStorageRetry();
-      }
-    }, 250);
-  }
-
-  function saveConfigNow(forceRepair) {
-    if (configSaveTimer) {
-      clearTimeout(configSaveTimer);
-      configSaveTimer = null;
-    }
-    if (storageRetryTimer) {
-      clearTimeout(storageRetryTimer);
-      storageRetryTimer = null;
-    }
-    if (storageInvalid && !forceRepair) {
-      return false;
-    }
-    if (forceRepair) {
-      storageInvalid = false;
+    if (storageInvalid) {
+      notify("Check the JSON in the global folders variable before saving.", "error");
+      return;
     }
     try {
       syncKnownItems();
-      if (!writeStoredConfig()) {
-        scheduleStorageRetry();
-        return false;
-      }
-      return true;
+      writeStoredConfig();
     } catch (err) {
       console.error("[folders] Could not save folder data.", err);
       notify(
         "Folder data could not be saved. See the browser console.",
         "error",
       );
-      return false;
     }
-  }
-
-  function scheduleConfigSave(explicitChange) {
-    if (storageInvalid && !explicitChange) {
-      return;
-    }
-    if (explicitChange) {
-      storageInvalid = false;
-      saveConfigNow(true);
-      return;
-    }
-    if (configSaveTimer) {
-      clearTimeout(configSaveTimer);
-    }
-    configSaveTimer = setTimeout(saveConfigNow, 150);
   }
 
   function getWorkspaces() {
@@ -446,10 +338,8 @@
 
   function syncKindItems(kind, nodes) {
     const target = Model.stores(folderConfig, kind).items;
-    const live = new Set();
     let changed = false;
     nodes.forEach(function (node) {
-      live.add(node.id);
       if (!target[node.id]) {
         Model.setItemPath(folderConfig, kind, node.id, "", itemLabel(node));
         changed = true;
@@ -887,7 +777,7 @@
     targets.forEach(function (flow) {
       setFlowState(flow, state, active);
     });
-    scheduleConfigSave(true);
+    saveConfigNow();
     [0, 80, 220, 500, 850].forEach(function (delay) {
       setTimeout(refreshFolderStateControls, delay);
     });
@@ -1075,7 +965,7 @@
             displayName = value;
             if (value !== node.name) {
               moveCombinedFolder(node.path, Model.parentPath(node.path), value);
-              scheduleConfigSave(true);
+              saveConfigNow();
               scheduleReconcile(0);
             }
           } catch (err) {
@@ -1200,7 +1090,7 @@
           if (record) {
             record.name = value;
             record.updatedAt = new Date().toISOString();
-            scheduleConfigSave(true);
+            saveConfigNow();
           }
         }
         markNodeRenamed(node, kind, original);
@@ -2070,7 +1960,7 @@
         );
         applyInheritedStatesToFlow(node, cleanTargetPath);
       });
-      scheduleConfigSave(true);
+      saveConfigNow();
       scheduleReconcile(0);
     } catch (err) {
       notify(err.message, "error");
@@ -2524,6 +2414,7 @@
     }
     if (
       !started ||
+      !configReady ||
       reconciling ||
       !native.tree ||
       !native.tree.length ||
@@ -2539,7 +2430,7 @@
     pendingExplorerViewport = null;
     reconciling = true;
     try {
-      const changed = syncKnownItems();
+      syncKnownItems();
       regroupCombinedRoot();
       restoreExplorerViewport(viewport);
       if (decorateTimer) {
@@ -2555,9 +2446,6 @@
         updateFooterButtons();
         restoreExplorerViewport(viewport);
       }, 0);
-      if (changed) {
-        scheduleConfigSave();
-      }
     } catch (err) {
       restoreExplorerViewport(viewport);
       console.error("[folders] Native Explorer reconciliation failed.", err);
@@ -2879,7 +2767,7 @@
       type: "folder",
       path: folder.path,
     };
-    scheduleConfigSave(true);
+    saveConfigNow();
     scheduleReconcile(0);
   }
 
@@ -2912,7 +2800,7 @@
         id: created.id,
         path: path,
       };
-      scheduleConfigSave(true);
+      saveConfigNow();
       scheduleReconcile(0);
       return;
     }
@@ -3373,7 +3261,7 @@
       selectedKeys.clear();
       primarySelectionKey = null;
       selectionAnchorKey = null;
-      scheduleConfigSave(true);
+      saveConfigNow();
       scheduleReconcile(0);
       notify("Selected content deleted.");
     } catch (err) {
@@ -3608,7 +3496,7 @@
 
   function attachNativeExplorer() {
     attachTimer = null;
-    if (!started) {
+    if (!started || !configReady) {
       return;
     }
     const found = findNativeExplorer();
@@ -4003,8 +3891,22 @@
   }
 
   function initEvents() {
+    addEditorEvent("flows:loaded", function () {
+      loadConfig();
+      scheduleAttach(0);
+    });
+    addEditorEvent("workspace:clear", function () {
+      configReady = false;
+      pendingRename = null;
+      // Undo and merge can replace the workspace without firing flows:loaded.
+      setTimeout(function () {
+        if (started && !configReady && RED.nodes.originalFlow()) {
+          loadConfig();
+          scheduleAttach(0);
+        }
+      }, 0);
+    });
     [
-      "flows:loaded",
       "flows:add",
       "flows:remove",
       "flows:change",
@@ -4012,19 +3914,28 @@
       "subflows:add",
       "subflows:remove",
       "subflows:change",
-      "workspace:clear",
-      "projects:load",
     ].forEach(function (eventName) {
       addEditorEvent(eventName, function (event) {
+        if (!configReady) {
+          return;
+        }
         if (eventName === "flows:remove" || eventName === "subflows:remove") {
+          // Node-RED removes global config nodes before clearing the old tabs.
+          if (!getGlobalConfigNode()) {
+            return;
+          }
           const kind = eventName === "subflows:remove" ? "subflow" : "flow";
           const itemStore = Model.stores(folderConfig, kind).items;
+          let changed = false;
           (Array.isArray(event) ? event : [event]).forEach(function (item) {
             if (item && item.id && itemStore[item.id]) {
               delete itemStore[item.id];
+              changed = true;
             }
           });
-          scheduleConfigSave(true);
+          if (changed) {
+            saveConfigNow();
+          }
         }
         if (
           Date.now() < stateUpdateUntil &&
@@ -4039,21 +3950,20 @@
         ) {
           return;
         }
+        if (
+          (eventName === "flows:add" || eventName === "flows:change" ||
+            eventName === "subflows:add" || eventName === "subflows:change") &&
+          getFoldersEntry(getGlobalConfigNode()) &&
+          syncKnownItems()
+        ) {
+          saveConfigNow();
+        }
         pendingExplorerViewport = {
           top: lastExplorerViewport.top,
           left: lastExplorerViewport.left,
         };
-        scheduleAttach(
-          eventName === "workspace:clear" || eventName === "projects:load"
-            ? 120
-            : 20,
-        );
+        scheduleAttach(20);
       });
-    });
-    addEditorEvent("deploy", function () {
-      if (configSaveTimer) {
-        saveConfigNow();
-      }
     });
   }
 
@@ -4428,7 +4338,7 @@
               entry.record.color = color;
               entry.record.updatedAt = updatedAt;
             });
-            scheduleConfigSave(true);
+            saveConfigNow();
             records.forEach(function (entry) {
               const target = entry.target;
               const key =
@@ -4684,17 +4594,13 @@
     }
     started = true;
     loadLocalState();
-    folderConfig = readStoredConfig();
-    if (loadedFromLocalBackup) {
-      setTimeout(function () {
-        if (started) {
-          saveConfigNow(true);
-        }
-      }, 0);
-    }
     initEvents();
     initObserver();
-    scheduleAttach(0);
+    // Installing from the palette can happen after the flows have loaded.
+    if (RED.nodes.originalFlow()) {
+      loadConfig();
+      scheduleAttach(0);
+    }
     healthTimer = setInterval(function () {
       if (
         !native.tree ||
@@ -4717,15 +4623,12 @@
       return;
     }
     started = false;
-    if (configSaveTimer) {
-      saveConfigNow();
-    }
+    configReady = false;
     [
       attachTimer,
       reconcileTimer,
       decorateTimer,
       menuBindTimer,
-      storageRetryTimer,
     ].forEach(function (timer) {
       if (timer) {
         clearTimeout(timer);
@@ -4735,7 +4638,6 @@
     reconcileTimer = null;
     decorateTimer = null;
     menuBindTimer = null;
-    storageRetryTimer = null;
     if (healthTimer) {
       clearInterval(healthTimer);
       healthTimer = null;
@@ -4798,18 +4700,25 @@
     });
   }
 
-  if (
-    window.RED &&
-    RED.plugins &&
-    typeof RED.plugins.registerPlugin === "function"
-  ) {
-    RED.plugins.registerPlugin(PLUGIN_ID, {
-      type: "folders",
-      name: "Folders",
-      onadd: start,
-      onremove: stop,
-    });
+  function register() {
+    Model = window.NodeRedFoldersModel;
+    folderConfig = Model.emptyConfig();
+    if (window.RED && RED.plugins) {
+      RED.plugins.registerPlugin(PLUGIN_ID, {
+        type: "folders",
+        name: "Folders",
+        onadd: start,
+        onremove: stop,
+      });
+    } else {
+      $(start);
+    }
+  }
+
+  // Node-RED can finish loading the two resource scripts in either order.
+  if (Model) {
+    register();
   } else {
-    $(start);
+    window.addEventListener("folders:model-ready", register, { once: true });
   }
 })();
