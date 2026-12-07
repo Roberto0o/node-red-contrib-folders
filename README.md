@@ -1,6 +1,6 @@
 # Folders
 
-`node-red-contrib-folders`
+`node-red-contrib-folders` 2.0.2
 
 Folders adds a folder hierarchy to Node-RED's built-in Explorer for organising flows and subflows. It keeps the native Explorer rows and controls while adding batch actions, appearance settings, sorting, filtering, and a dedicated view for global configuration nodes.
 
@@ -44,7 +44,7 @@ Folder data is stored in the global environment variable named `folders`. Collap
 Found a bug, have a suggestion, or want to discuss a plugin?
 
 - Start a topic on the [Node-RED Forum](https://discourse.nodered.org/) and tag me.
-- Join the [Discord community](https://discord.gg/cheJvPZN).
+- Join the [Discord community](https://discord.gg/5KzTRv4g3W).
 
 ## License
 
